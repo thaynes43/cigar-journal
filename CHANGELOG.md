@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.47.3](https://github.com/thaynes43/cigar-journal/compare/v0.47.2...v0.47.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **crawler:** one failing shop no longer fails the whole fleet run (OP1545) ([#345](https://github.com/thaynes43/cigar-journal/issues/345)) ([91cb57a](https://github.com/thaynes43/cigar-journal/commit/91cb57a0f5267373151d99054955b16b68f76974))
+
 ## [0.47.2](https://github.com/thaynes43/cigar-journal/compare/v0.47.1...v0.47.2) (2026-09-23)
 
 
