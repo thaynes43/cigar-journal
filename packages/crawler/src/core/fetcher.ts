@@ -190,8 +190,16 @@ export function createFetcher(options: FetcherOptions = {}): Fetcher {
           continue;
         }
         return res;
-      } catch (error) {
+      } catch (rawError) {
         clearTimeout(timer);
+        // OUR OWN TIMER FIRED (OP1545). Node reports it as "This operation was
+        // aborted", which says neither which request nor how long we waited, and
+        // is what a shop that never answers (a connect or header stall) wrote into
+        // every nightly summary. Name the URL and the limit; the original abort
+        // stays on `cause`.
+        const error = controller.signal.aborted
+          ? new Error(`request timed out after ${timeout}ms: ${url}`, { cause: rawError })
+          : rawError;
         lastError = error;
         if (attempt === 0) {
           await sleep(RETRY_BACKOFF_MS);

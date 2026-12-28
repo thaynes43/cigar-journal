@@ -6,7 +6,7 @@ import { getAdapter, adapterSlugs } from "./adapters/index.js";
 import { describeError } from "./core/errors.js";
 import { createFetcher } from "./core/fetcher.js";
 import { runIngest, type CrawlMode, type IngestResult } from "./core/ingest.js";
-import { runFleet, type FleetResult } from "./core/fleet.js";
+import { assessFleet, formatFleetSummary, runFleet } from "./core/fleet.js";
 import { withVendorLaneLock } from "./core/run-record.js";
 import { runProbe, formatProbe, probeFetchBudget } from "./core/probe.js";
 import { formatReviewProbe, reviewProbeFetchBudget, reviewSourceOf, runReviewProbe } from "./core/reviews.js";
@@ -66,7 +66,9 @@ usage:
                      serially, in TIER ORDER (ADR-015) — one crawl_runs row, lane
                      lock and --limit per vendor, exactly as --vendor gives one. A
                      vendor's failure is logged and the walk continues; the exit
-                     code is 1 if any vendor failed. Mutually exclusive with --vendor.
+                     code is 1 only when every shop failed or more than a quarter
+                     did. A lone failing shop exits 0 and is named on a SHOP FAILED
+                     line (SHOP DOWN after 14 days). Mutually exclusive with --vendor.
   --mode             seed (create catalog + offers + photos), offers (offers only,
                      no catalog creation), or enrich (drain the gap-fill queue).
                      --all-enabled takes offers or enrich; seeding the catalog is a
@@ -395,34 +397,6 @@ function formatSummary(
   return lines.join("\n");
 }
 
-// The fleet roll-up printed after the last vendor's own summary. One line per
-// vendor in the order they ran, so the tier ordering is legible in the log, then
-// the totals an operator (and the alerting on the Job) reads first.
-//
-// `skipped` is kept out of `failed` deliberately: it means another process held
-// that vendor's lane lock, which is the lock doing its job, not an incident.
-function formatFleetSummary(result: FleetResult, photosEnabled: boolean, dryRun: boolean): string {
-  const succeeded = result.outcomes.filter((o) => o.status === "succeeded").length;
-  const skipped = result.outcomes.filter((o) => o.status === "skipped").length;
-  const lines = [
-    `fleet ${result.mode}  vendors=${result.outcomes.length} succeeded=${succeeded} ` +
-      `failed=${result.failed} skipped=${skipped}` +
-      `${photosEnabled ? "" : "  [photos disabled]"}${dryRun ? "  [dry run]" : ""}`,
-  ];
-  for (const outcome of result.outcomes) {
-    lines.push(
-      `  tier ${outcome.tier}  ${outcome.slug}  ${outcome.status}` +
-        (outcome.error ? `  ${outcome.error}` : ""),
-    );
-  }
-  for (const name of result.unregistered) {
-    // An enabled row nothing can crawl: a registry/deploy mismatch, named so it can
-    // be acted on rather than counted so it can be ignored.
-    lines.push(`  no adapter for enabled vendor "${name}" — skipped`);
-  }
-  return lines.join("\n");
-}
-
 // EVERY POOL THIS CLI OPENS, GUARDED THE SAME WAY (@cj/db pool-errors.ts).
 //
 // A Postgres that goes away mid-run — a CNPG failover, a rolling upgrade, an
@@ -482,8 +456,9 @@ async function runFleetMode(args: CrawlArgs, mode: CrawlMode, databaseUrl: strin
       onUnregistered: (name) =>
         console.warn(`vendor "${name}" is crawl_enabled but no adapter is registered for it — skipped.`),
     });
-    console.log(formatFleetSummary(result, storage !== null, args.dryRun));
-    return result.failed > 0 ? 1 : 0;
+    const verdict = await assessFleet(db, result);
+    console.log(formatFleetSummary(result, verdict, storage !== null, args.dryRun));
+    return verdict.exitCode;
   } finally {
     await pool.end();
   }

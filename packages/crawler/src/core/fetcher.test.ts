@@ -322,3 +322,33 @@ describe("a network failure", () => {
     expect(describeError(error)).toBe("fetch failed (CERT_HAS_EXPIRED: certificate has expired)");
   });
 });
+
+// OUR OWN TIMEOUT NAMES ITSELF (OP1545). A shop that never answers used to be
+// recorded as "This operation was aborted" in every nightly summary.
+describe("a request that exceeds the timeout", () => {
+  it("fails twice with a message naming the URL and the limit, the abort kept on cause", async () => {
+    let calls = 0;
+    const fetcher = createFetcher({
+      minIntervalMs: 0,
+      jitterMs: 0,
+      allowFastInterval: true,
+      timeoutMs: 5,
+      sleep: () => Promise.resolve(),
+      fetchImpl: (_url, init) => {
+        calls += 1;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+        });
+      },
+    });
+
+    const error = await fetcher.fetchText("https://shop.test/robots.txt").then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(calls).toBe(2);
+    expect((error as Error).message).toBe("request timed out after 5ms: https://shop.test/robots.txt");
+    expect(describeError(error)).toMatch(/^request timed out after 5ms: https:\/\/shop\.test\/robots\.txt \(.*abort/i);
+  });
+});
