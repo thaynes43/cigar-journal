@@ -5,11 +5,7 @@ import { describeError } from "./errors.js";
 import type { VendorAdapter } from "../adapters/types.js";
 import type { CrawlMode, IngestResult } from "./ingest.js";
 import { withVendorLaneLock } from "./run-record.js";
-import {
-  vendorPostureDrift,
-  type VendorPostureDrift,
-  type VendorPostureRow,
-} from "./vendor-posture.js";
+import { vendorPostureDrift, type VendorPostureDrift, type VendorPostureRow } from "./vendor-posture.js";
 
 // ONE CRAWL OVER THE FLEET, IN TIER ORDER (ADR-015, closes #156).
 //
@@ -150,16 +146,9 @@ export async function runFleet(
 
     let outcome: FleetVendorOutcome;
     try {
-      const lane = await withVendorLaneLock(pool, row.id, input.mode, () =>
-        input.runVendor(adapter, row.id),
-      );
+      const lane = await withVendorLaneLock(pool, row.id, input.mode, () => input.runVendor(adapter, row.id));
       outcome = lane.acquired
-        ? {
-            ...base,
-            status: lane.value.status,
-            result: lane.value,
-            error: lane.value.error ?? null,
-          }
+        ? { ...base, status: lane.value.status, result: lane.value, error: lane.value.error ?? null }
         : { ...base, status: "skipped", result: null, error: null };
     } catch (error) {
       outcome = { ...base, status: "failed", result: null, error: describeError(error) };
@@ -177,28 +166,28 @@ export async function runFleet(
   };
 }
 
-// WHEN ONE SHOP'S FAILURE FAILS THE NIGHT (OP1545).
+// WHEN ONE SHOP'S FAILURE FAILS THE NIGHT: IT NEVER DOES (OP1545).
 //
-// `failed > 0` used to be the whole verdict, so one shop that never answered
+// `failed > 0` used to be the whole verdict, so one shop that never answers
 // (montefortuna, from late November 2026: two 15 s timeouts, 31 s, `pages=0`)
 // failed the Job every night and, through `backoffLimit`, re-ran the whole
 // fleet's walk, while the other eight shops succeeded. A page that is always on
 // stops meaning anything, and would hide the night all nine shops fail.
 //
-// The shop is NOT hidden: its failure is still its own `crawl_runs` row
-// (`status = failed`, with `error`), still a `status=failed` block in the log, and
-// is now named again in a verdict line with how long it has been failing. What
-// changes is only the exit code, which is 1 when the fleet itself is unwell:
+// Coordinator ruling 2026-12-28: one shop never fails the run, however long it has
+// failed. The exit code is 1 only when the fleet itself is unwell:
 //
 //   * every shop that was attempted failed (an outage on our side: egress, DB);
-//   * more than FLEET_MAX_FAILED_SHARE of the attempted shops failed;
-//   * a shop has failed on every run for PERSISTENT_FAILURE_DAYS or longer, so a
-//     lone broken shop is tolerated for a fortnight and then pages again.
+//   * more than FLEET_MAX_FAILED_SHARE of the attempted shops failed.
 //
-// A `skipped` shop (lane lock held elsewhere) is not attempted and counts for
-// nothing, as before.
+// The shop is NOT hidden. Its failure stays its own `crawl_runs` row (`status =
+// failed`, with `error`) and a `status=failed` block in the log, and the summary
+// names it: `SHOP FAILED <slug>`, and `SHOP DOWN <slug>` once it has failed every
+// run for SHOP_DOWN_DAYS or longer, so a separate low-severity log alert can pick
+// out exactly the shops that have been dark for a while. A `skipped` shop (lane
+// lock held elsewhere) is not attempted and counts for nothing, as before.
 export const FLEET_MAX_FAILED_SHARE = 0.25;
-export const PERSISTENT_FAILURE_DAYS = 14;
+export const SHOP_DOWN_DAYS = 14;
 // Only the last runs matter; a bound keeps the read cheap on a long-lived table.
 const STREAK_SCAN_LIMIT = 400;
 
@@ -212,21 +201,11 @@ export interface FailureStreak {
 // The shop's current run of consecutive failed `crawl_runs` for one mode. A
 // `running` row is skipped: the next start's sweep closes it as failed (#155) and
 // it says nothing about the outcome yet.
-export async function failureStreak(
-  db: Database,
-  vendorId: string,
-  mode: CrawlMode,
-): Promise<FailureStreak | null> {
+export async function failureStreak(db: Database, vendorId: string, mode: CrawlMode): Promise<FailureStreak | null> {
   const rows = await db
     .select({ status: crawlRuns.status, startedAt: crawlRuns.startedAt })
     .from(crawlRuns)
-    .where(
-      and(
-        eq(crawlRuns.vendorId, vendorId),
-        eq(crawlRuns.kind, mode),
-        ne(crawlRuns.status, "running"),
-      ),
-    )
+    .where(and(eq(crawlRuns.vendorId, vendorId), eq(crawlRuns.kind, mode), ne(crawlRuns.status, "running")))
     .orderBy(desc(crawlRuns.startedAt))
     .limit(STREAK_SCAN_LIMIT);
   let runs = 0;
@@ -244,7 +223,9 @@ export interface FleetFailure {
   name: string;
   error: string | null;
   streak: FailureStreak | null;
-  persistent: boolean;
+  // Failed every run for SHOP_DOWN_DAYS or longer (and at least two runs). Reported
+  // as `SHOP DOWN`; it never changes the exit code.
+  down: boolean;
 }
 
 export interface FleetVerdict {
@@ -258,11 +239,11 @@ export interface FleetVerdict {
 export async function assessFleet(
   db: Database,
   result: FleetResult,
-  options: { now?: Date; maxFailedShare?: number; persistentDays?: number } = {},
+  options: { now?: Date; maxFailedShare?: number; downDays?: number } = {},
 ): Promise<FleetVerdict> {
   const now = options.now ?? new Date();
   const maxShare = options.maxFailedShare ?? FLEET_MAX_FAILED_SHARE;
-  const persistentMs = (options.persistentDays ?? PERSISTENT_FAILURE_DAYS) * 24 * 60 * 60 * 1000;
+  const downMs = (options.downDays ?? SHOP_DOWN_DAYS) * 24 * 60 * 60 * 1000;
 
   const failures: FleetFailure[] = [];
   for (const outcome of result.outcomes) {
@@ -276,17 +257,11 @@ export async function assessFleet(
     }
     // An outcome with no `crawl_runs` row (it threw before one was opened, or a
     // dry run wrote none) is not in the history yet, so this night is added.
-    if (outcome.result?.crawlRunId == null)
+    if (outcome.result?.crawlRunId == null) {
       streak = { since: streak?.since ?? now, runs: (streak?.runs ?? 0) + 1 };
-    const persistent =
-      streak !== null && streak.runs >= 2 && now.getTime() - streak.since.getTime() >= persistentMs;
-    failures.push({
-      slug: outcome.slug,
-      name: outcome.name,
-      error: outcome.error,
-      streak,
-      persistent,
-    });
+    }
+    const down = streak !== null && streak.runs >= 2 && now.getTime() - streak.since.getTime() >= downMs;
+    failures.push({ slug: outcome.slug, name: outcome.name, error: outcome.error, streak, down });
   }
 
   const attempted = result.outcomes.filter((o) => o.status !== "skipped").length;
@@ -295,17 +270,7 @@ export async function assessFleet(
   if (failed > 0 && failed === attempted) {
     reasons.push(`every attempted shop failed (${failed} of ${attempted})`);
   } else if (attempted > 0 && failed / attempted > maxShare) {
-    reasons.push(
-      `${failed} of ${attempted} shops failed, over the ${Math.round(maxShare * 100)}% the fleet tolerates`,
-    );
-  }
-  for (const f of failures) {
-    if (f.persistent && f.streak) {
-      reasons.push(
-        `${f.slug} has failed ${f.streak.runs} runs in a row since ${f.streak.since.toISOString().slice(0, 10)}` +
-          ` (limit ${options.persistentDays ?? PERSISTENT_FAILURE_DAYS} days)`,
-      );
-    }
+    reasons.push(`${failed} of ${attempted} shops failed, over the ${Math.round(maxShare * 100)}% the fleet tolerates`);
   }
   return { exitCode: reasons.length > 0 ? 1 : 0, failures, reasons };
 }
@@ -341,13 +306,14 @@ export function formatFleetSummary(
     lines.push(`  no adapter for enabled vendor "${name}" — skipped`);
   }
   // The verdict, last and greppable. A shop that failed is named here even when
-  // the night as a whole is not failed (OP1545): that is the line to read, and to
-  // alert on, instead of the Job's exit code.
+  // the night as a whole is not failed (OP1545): `SHOP FAILED` for any failure,
+  // `SHOP DOWN` once it has failed every run for SHOP_DOWN_DAYS or longer.
   for (const f of verdict.failures) {
     const streak = f.streak
-      ? `failing ${f.streak.runs} run${f.streak.runs === 1 ? "" : "s"} in a row since ${f.streak.since.toISOString().slice(0, 10)}`
+      ? `failing ${f.streak.runs} run${f.streak.runs === 1 ? "" : "s"} in a row since ` +
+        f.streak.since.toISOString().slice(0, 10)
       : "streak unknown";
-    lines.push(`  SHOP FAILED ${f.slug}: ${f.error ?? "unknown"} (${streak})`);
+    lines.push(`  SHOP ${f.down ? "DOWN" : "FAILED"} ${f.slug}: ${f.error ?? "unknown"} (${streak})`);
   }
   if (verdict.exitCode === 1) {
     lines.push(`fleet ${result.mode} FAILED (exit 1): ${verdict.reasons.join("; ")}`);

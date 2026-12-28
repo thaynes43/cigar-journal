@@ -105,7 +105,8 @@ an LLM. The MCP adapter never treats the model as an authorization authority.
 - **Probes:** `/api/health` (process-only, house pattern) for k8s; Gatus for
   the web origin and `/mcp` reachability; crawler CronJobs alert on repeated
   failure, not single misses. A fleet run exits 1 only when the fleet is unwell;
-  one failing shop exits 0 and is named by a `SHOP FAILED` / `DEGRADED` log line
+  one failing shop exits 0 and is named by a `SHOP FAILED` log line (`SHOP DOWN`
+  after 14 days)
   (`.agents/reference/vendor-sources.md`, "When a fleet run exits 1").
 - **Credential expiry:** long-lived OAuth access tokens (lead 7 days) and
   `RELEASE_PLEASE_TOKEN` (lead 14 days) are counted down daily from haynes-ops

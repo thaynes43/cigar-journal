@@ -122,9 +122,7 @@ function defaultSleep(ms: number): Promise<void> {
 export function createFetcher(options: FetcherOptions = {}): Fetcher {
   const ua = options.userAgent ?? CRAWLER_UA;
   const requested = options.minIntervalMs ?? MIN_INTERVAL_MS;
-  const minInterval = options.allowFastInterval
-    ? requested
-    : Math.max(requested, MIN_INTERVAL_FLOOR_MS);
+  const minInterval = options.allowFastInterval ? requested : Math.max(requested, MIN_INTERVAL_FLOOR_MS);
   const jitter = options.jitterMs ?? JITTER_MS;
   const timeout = options.timeoutMs ?? TIMEOUT_MS;
   const doFetch = options.fetchImpl ?? fetch;
@@ -157,10 +155,7 @@ export function createFetcher(options: FetcherOptions = {}): Fetcher {
   // Serialize every request behind the shared limiter, waiting out the interval —
   // and any cooldown a throttled response left behind, whichever is later.
   async function throttle(): Promise<void> {
-    const readyAt = Math.max(
-      lastDispatch + minInterval + Math.floor(random() * jitter),
-      cooldownUntil,
-    );
+    const readyAt = Math.max(lastDispatch + minInterval + Math.floor(random() * jitter), cooldownUntil);
     const wait = readyAt - now();
     if (wait > 0) await sleep(wait);
     lastDispatch = now();

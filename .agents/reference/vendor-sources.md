@@ -361,15 +361,16 @@ admin-triggered, attributed.
 ## When a fleet run exits 1 (OP1545)
 
 `crawl --all-enabled` walks every enabled shop and exits 1 only when the fleet is
-unwell: every attempted shop failed, more than 25% of them did, or one shop has
-failed every run for 14 days (`PERSISTENT_FAILURE_DAYS` in `core/fleet.ts`). One
-failing shop exits 0, so the CronJob reads Complete, but it is not hidden:
+unwell: every attempted shop failed, or more than 25% of them did
+(`FLEET_MAX_FAILED_SHARE` in `core/fleet.ts`). One failing shop never exits 1,
+however long it has failed (coordinator ruling 2026-12-28), so the CronJob reads
+Complete. It is not hidden:
 
 - the log carries `SHOP FAILED <slug>: <error> (failing N runs in a row since
   <date>)` and a last line `fleet <mode> DEGRADED (exit 0): ... failed: <slug>`;
+- once the shop has failed every run for 14 days (`SHOP_DOWN_DAYS`) the line starts
+  `SHOP DOWN <slug>` instead, which is what a low-severity log alert matches;
 - its `crawl_runs` row is `status = failed` with the error:
   `SELECT status, error, started_at FROM crawl_runs WHERE kind = 'enrich' ORDER BY started_at DESC`
   joined to `vendors` by `vendor_id`;
 - a timeout of our own 15 s limit reads `request timed out after 15000ms: <url>`.
-
-Alert on the log lines (`SHOP FAILED`, `DEGRADED`), not only on the Job.

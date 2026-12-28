@@ -149,8 +149,7 @@ describe("fleet walk (embedded Postgres)", () => {
         asked.push(adapter.slug);
         // A run that CLOSED itself as failed (runIngest catches its own errors and
         // writes the crawl_runs row) …
-        if (adapter.slug === "fox-cigar")
-          return { ...result("failed"), error: "robots.txt disallows /" };
+        if (adapter.slug === "fox-cigar") return { ...result("failed"), error: "robots.txt disallows /" };
         // … and one that threw before there was a run row to close.
         if (adapter.slug === "small-batch-cigar") throw new Error("adapter exploded");
         return result("succeeded");
@@ -203,9 +202,7 @@ describe("fleet walk (embedded Postgres)", () => {
     });
 
     // The line an operator reads, and the one that says which side the fault is on.
-    expect(fleet.outcomes[0]!.error).toBe(
-      "fetch failed (CERT_HAS_EXPIRED: certificate has expired)",
-    );
+    expect(fleet.outcomes[0]!.error).toBe("fetch failed (CERT_HAS_EXPIRED: certificate has expired)");
     expect(fleet.outcomes[1]!.status).toBe("succeeded");
     expect(fleet.failed).toBe(1);
   });
@@ -272,33 +269,26 @@ describe("fleet walk (embedded Postgres)", () => {
     // Fox ships tier 1; this row says 4.
     const foxId = await register(foxCigar, { tier: 4 });
 
-    const fleet = await runFleet(pg.db, pool, {
-      mode: "offers",
-      runVendor: async () => result("succeeded"),
-    });
+    const fleet = await runFleet(pg.db, pool, { mode: "offers", runVendor: async () => result("succeeded") });
 
     expect(fleet.outcomes[0]!.drift.map((d) => d.field)).toContain("tier");
-    const row = await pg.db
-      .select({ tier: vendors.tier })
-      .from(vendors)
-      .where(eq(vendors.id, foxId));
+    const row = await pg.db.select({ tier: vendors.tier }).from(vendors).where(eq(vendors.id, foxId));
     expect(row[0]!.tier).toBe(4);
   });
 
   // WHAT DECIDES THE EXIT CODE (OP1545). One shop that never answers must not fail
-  // the whole night, and must still be named; the night fails when the fleet is
-  // unwell. Each case runs the real fleet walk over registered shops and reads the
-  // verdict the CLI prints and exits with.
+  // the whole night, however long it has failed, and must still be named; the night
+  // fails only when the fleet is unwell. Each case runs the real fleet walk over
+  // registered shops and reads the verdict the CLI prints and exits with.
   describe("fleet verdict", () => {
-    const SLUGS = [foxCigar, smallBatchCigar, cubanLous];
+    const SHOPS = [foxCigar, smallBatchCigar, cubanLous];
+    const NOW = new Date("2026-12-28T03:00:00Z");
+    const TIMEOUT = "request timed out after 15000ms: https://shop.test/robots.txt";
 
-    async function walk(
-      failing: string[],
-    ): Promise<{ fleet: FleetResult; ids: Map<string, string> }> {
+    async function walk(failing: string[]): Promise<{ fleet: FleetResult; ids: Map<string, string> }> {
       await clearRegistry();
       const ids = new Map<string, string>();
-      for (const [i, adapter] of SLUGS.entries())
-        ids.set(adapter.slug, await register(adapter, { tier: i + 1 }));
+      for (const [i, adapter] of SHOPS.entries()) ids.set(adapter.slug, await register(adapter, { tier: i + 1 }));
       const fleet = await runFleet(pg.db, pool, {
         mode: "enrich",
         runVendor: async (adapter, vendorId) => {
@@ -309,64 +299,64 @@ describe("fleet walk (embedded Postgres)", () => {
               vendorId,
               kind: "enrich",
               status: failed ? "failed" : "succeeded",
-              error: failed
-                ? "request timed out after 15000ms: https://shop.test/robots.txt"
-                : null,
+              error: failed ? TIMEOUT : null,
               startedAt: new Date("2026-12-28T02:00:00Z"),
               finishedAt: new Date("2026-12-28T02:00:31Z"),
             })
             .returning({ id: crawlRuns.id });
-          const withRow = (r: IngestResult): IngestResult => ({ ...r, crawlRunId: row!.id });
           // As runIngest does: the row is closed failed and the run RETURNS failed.
-          if (failed)
-            return {
-              ...withRow(result("failed")),
-              error: "request timed out after 15000ms: https://shop.test/robots.txt",
-            };
-          return withRow(result("succeeded"));
+          const run: IngestResult = { ...result(failed ? "failed" : "succeeded"), crawlRunId: row!.id };
+          return failed ? { ...run, error: TIMEOUT } : run;
         },
       });
       return { fleet, ids };
     }
 
-    const NOW = new Date("2026-12-28T03:00:00Z");
+    // Failed `crawl_runs` for one shop, one a night, `nights` nights ending the night before NOW.
+    async function seedFailingNights(vendorId: string, nights: number): Promise<void> {
+      for (let d = 1; d <= nights; d++) {
+        await pg.db.insert(crawlRuns).values({
+          vendorId,
+          kind: "enrich",
+          status: "failed",
+          error: TIMEOUT,
+          startedAt: new Date(Date.UTC(2026, 11, 28 - d, 2, 0, 0)),
+          finishedAt: new Date(Date.UTC(2026, 11, 28 - d, 2, 0, 31)),
+        });
+      }
+    }
 
     it("none fail: exits 0 and reads COMPLETE", async () => {
       const { fleet } = await walk([]);
       const verdict = await assessFleet(pg.db, fleet, { now: NOW });
       expect(verdict.exitCode).toBe(0);
       expect(verdict.failures).toEqual([]);
-      expect(formatFleetSummary(fleet, verdict, true, false)).toMatch(
-        /fleet enrich COMPLETE \(exit 0\)$/,
-      );
+      expect(formatFleetSummary(fleet, verdict, true, false)).toMatch(/fleet enrich COMPLETE \(exit 0\)$/);
     });
 
     it("one shop fails among several: exits 0, and the shop is named with its error and streak", async () => {
-      // Ten shops would be needed for 1 in 10; with three, widen the share so the
-      // case is the one production has (1 of 9 attempted).
+      // Production is 1 of 9 attempted; with three registered shops the tolerated share is widened to match.
       const { fleet } = await walk(["small-batch-cigar"]);
       const verdict = await assessFleet(pg.db, fleet, { now: NOW, maxFailedShare: 0.5 });
       expect(verdict.exitCode).toBe(0);
       expect(verdict.failures.map((f) => f.slug)).toEqual(["small-batch-cigar"]);
       expect(verdict.failures[0]!.streak?.runs).toBe(1);
+      expect(verdict.failures[0]!.down).toBe(false);
       const text = formatFleetSummary(fleet, verdict, true, false);
       expect(text).toContain("failed=1");
-      expect(text).toContain(
-        "SHOP FAILED small-batch-cigar: request timed out after 15000ms: https://shop.test/robots.txt (failing 1 run in a row since 2026-12-28)",
-      );
-      expect(text).toMatch(
-        /fleet enrich DEGRADED \(exit 0\): 1 shop\(s\) failed: small-batch-cigar; the rest completed$/,
-      );
+      expect(text).toContain(`SHOP FAILED small-batch-cigar: ${TIMEOUT} (failing 1 run in a row since 2026-12-28)`);
+      expect(text).not.toContain("SHOP DOWN");
+      expect(text).toMatch(/fleet enrich DEGRADED \(exit 0\): 1 shop\(s\) failed: small-batch-cigar; the rest completed$/);
       // Not hidden: the failed run is still on the record.
       const failedRows = await pg.db.select().from(crawlRuns).where(eq(crawlRuns.status, "failed"));
       expect(failedRows).toHaveLength(1);
     });
 
     it("all shops fail: exits 1", async () => {
-      const { fleet } = await walk(SLUGS.map((a) => a.slug));
+      const { fleet } = await walk(SHOPS.map((a) => a.slug));
       const verdict = await assessFleet(pg.db, fleet, { now: NOW });
       expect(verdict.exitCode).toBe(1);
-      expect(verdict.reasons[0]).toMatch(/every attempted shop failed \(3 of 3\)/);
+      expect(verdict.reasons).toEqual(["every attempted shop failed (3 of 3)"]);
       expect(formatFleetSummary(fleet, verdict, true, false)).toMatch(
         /fleet enrich FAILED \(exit 1\): every attempted shop failed/,
       );
@@ -376,9 +366,7 @@ describe("fleet walk (embedded Postgres)", () => {
       const { fleet } = await walk(["fox-cigar"]);
       // 1 of 3 is 33%: over the default 25%.
       expect((await assessFleet(pg.db, fleet, { now: NOW })).exitCode).toBe(1);
-      expect((await assessFleet(pg.db, fleet, { now: NOW, maxFailedShare: 0.34 })).exitCode).toBe(
-        0,
-      );
+      expect((await assessFleet(pg.db, fleet, { now: NOW, maxFailedShare: 0.34 })).exitCode).toBe(0);
     });
 
     it("a skipped shop is not attempted and does not count", async () => {
@@ -399,14 +387,13 @@ describe("fleet walk (embedded Postgres)", () => {
           },
         ],
       };
-      const verdict = await assessFleet(pg.db, skipped, { now: NOW });
-      expect(verdict.exitCode).toBe(0);
+      expect((await assessFleet(pg.db, skipped, { now: NOW })).exitCode).toBe(0);
     });
 
-    it("one shop failing on every run for the persistent window: exits 1 and says so", async () => {
+    it("a shop that has failed for 14 days reads SHOP DOWN, and still never sets exit 1", async () => {
       const { fleet, ids } = await walk(["small-batch-cigar"]);
       const id = ids.get("small-batch-cigar")!;
-      // A success 30 days back, then a failure every night since (today's is above).
+      // A success a month back, then a failure every night since (tonight's is above).
       await pg.db.insert(crawlRuns).values({
         vendorId: id,
         kind: "enrich",
@@ -414,32 +401,30 @@ describe("fleet walk (embedded Postgres)", () => {
         startedAt: new Date("2026-11-27T02:00:00Z"),
         finishedAt: new Date("2026-11-27T02:05:00Z"),
       });
-      for (let d = 1; d <= 20; d++) {
-        await pg.db.insert(crawlRuns).values({
-          vendorId: id,
-          kind: "enrich",
-          status: "failed",
-          error: "x",
-          startedAt: new Date(Date.UTC(2026, 11, 28 - d, 2, 0, 0)),
-          finishedAt: new Date(Date.UTC(2026, 11, 28 - d, 2, 0, 31)),
-        });
-      }
+      await seedFailingNights(id, 20);
       const streak = await failureStreak(pg.db, id, "enrich");
       expect(streak?.runs).toBe(21);
       expect(streak?.since.toISOString()).toBe("2026-12-08T02:00:00.000Z");
 
       const verdict = await assessFleet(pg.db, fleet, { now: NOW, maxFailedShare: 0.5 });
-      expect(verdict.exitCode).toBe(1);
-      expect(verdict.reasons).toEqual([
-        "small-batch-cigar has failed 21 runs in a row since 2026-12-08 (limit 14 days)",
-      ]);
-      // A shorter streak under the same window stays at 0.
-      const short = await assessFleet(pg.db, fleet, {
-        now: NOW,
-        maxFailedShare: 0.5,
-        persistentDays: 30,
-      });
-      expect(short.exitCode).toBe(0);
+      expect(verdict.exitCode).toBe(0);
+      expect(verdict.reasons).toEqual([]);
+      expect(verdict.failures[0]!.down).toBe(true);
+      const text = formatFleetSummary(fleet, verdict, true, false);
+      expect(text).toContain(`SHOP DOWN small-batch-cigar: ${TIMEOUT} (failing 21 runs in a row since 2026-12-08)`);
+      expect(text).not.toContain("SHOP FAILED");
+      expect(text).toMatch(/fleet enrich DEGRADED \(exit 0\)/);
+      // The same streak under a longer window is still only FAILED.
+      const longer = await assessFleet(pg.db, fleet, { now: NOW, maxFailedShare: 0.5, downDays: 30 });
+      expect(longer.failures[0]!.down).toBe(false);
+    });
+
+    it("13 days of failures is not yet SHOP DOWN", async () => {
+      const { fleet, ids } = await walk(["small-batch-cigar"]);
+      await seedFailingNights(ids.get("small-batch-cigar")!, 12);
+      const verdict = await assessFleet(pg.db, fleet, { now: NOW, maxFailedShare: 0.5 });
+      expect(verdict.failures[0]!.streak?.runs).toBe(13);
+      expect(verdict.failures[0]!.down).toBe(false);
     });
 
     it("a failed dry run (no crawl_runs row) still counts tonight in the streak", async () => {
@@ -475,12 +460,7 @@ describe("fleet walk (embedded Postgres)", () => {
         ["failed", "2026-12-27"],
       ] as const;
       for (const [status, day] of rows) {
-        await pg.db.insert(crawlRuns).values({
-          vendorId: id,
-          kind: "enrich",
-          status,
-          startedAt: new Date(`${day}T02:00:00Z`),
-        });
+        await pg.db.insert(crawlRuns).values({ vendorId: id, kind: "enrich", status, startedAt: new Date(`${day}T02:00:00Z`) });
       }
       const streak = await failureStreak(pg.db, id, "enrich");
       expect(streak?.runs).toBe(1);
