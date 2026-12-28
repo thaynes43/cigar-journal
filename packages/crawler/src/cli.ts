@@ -6,12 +6,21 @@ import { getAdapter, adapterSlugs } from "./adapters/index.js";
 import { describeError } from "./core/errors.js";
 import { createFetcher } from "./core/fetcher.js";
 import { runIngest, type CrawlMode, type IngestResult } from "./core/ingest.js";
-import { runFleet, type FleetResult } from "./core/fleet.js";
+import { assessFleet, formatFleetSummary, runFleet } from "./core/fleet.js";
 import { withVendorLaneLock } from "./core/run-record.js";
 import { runProbe, formatProbe, probeFetchBudget } from "./core/probe.js";
-import { formatReviewProbe, reviewProbeFetchBudget, reviewSourceOf, runReviewProbe } from "./core/reviews.js";
+import {
+  formatReviewProbe,
+  reviewProbeFetchBudget,
+  reviewSourceOf,
+  runReviewProbe,
+} from "./core/reviews.js";
 import { runBrandImages, probeBrandTaxonomy, type BrandImagesResult } from "./core/brand-images.js";
-import { adapterPosture, vendorPostureDrift, formatVendorPostureDrift } from "./core/vendor-posture.js";
+import {
+  adapterPosture,
+  vendorPostureDrift,
+  formatVendorPostureDrift,
+} from "./core/vendor-posture.js";
 import {
   parseApprovedWiki,
   diffApproved,
@@ -66,7 +75,9 @@ usage:
                      serially, in TIER ORDER (ADR-015) — one crawl_runs row, lane
                      lock and --limit per vendor, exactly as --vendor gives one. A
                      vendor's failure is logged and the walk continues; the exit
-                     code is 1 if any vendor failed. Mutually exclusive with --vendor.
+                     code is 1 when every shop failed, more than a quarter did, or
+                     one has failed on every run for 14 days (a lone failing shop
+                     is named on a DEGRADED line and exits 0). Mutually exclusive with --vendor.
   --mode             seed (create catalog + offers + photos), offers (offers only,
                      no catalog creation), or enrich (drain the gap-fill queue).
                      --all-enabled takes offers or enrich; seeding the catalog is a
@@ -168,7 +179,8 @@ function parseArgs(argv: string[]): CrawlArgs {
         break;
       case "--limit": {
         const value = Number(argv[++i]);
-        if (!Number.isInteger(value) || value < 1) throw new Error("--limit must be a positive integer");
+        if (!Number.isInteger(value) || value < 1)
+          throw new Error("--limit must be a positive integer");
         args.limit = value;
         break;
       }
@@ -292,7 +304,9 @@ function formatSummary(
   // Printed next to the error block precisely because it used to be counted in it:
   // an operator reading `errors=10453` was reading this number.
   if (s.locsBeyondBudget) {
-    lines.push(`  locs beyond page budget (maxPages=${adapter.maxPages ?? "-"}): ${s.locsBeyondBudget}`);
+    lines.push(
+      `  locs beyond page budget (maxPages=${adapter.maxPages ?? "-"}): ${s.locsBeyondBudget}`,
+    );
   }
   const sampling = s.sitemapSampling;
   if (sampling) {
@@ -343,7 +357,8 @@ function formatSummary(
     // run that refused nothing is unchanged), and they are printed on the same
     // terms: a line that says `skipped-market=0` every night is a line an operator
     // stops reading, which is how a non-zero one goes unnoticed.
-    if (enrich.skippedMarket) lines.push(`  enrich links refused (market): ${enrich.skippedMarket}`);
+    if (enrich.skippedMarket)
+      lines.push(`  enrich links refused (market): ${enrich.skippedMarket}`);
     if (enrich.photoRefused) {
       // Not a retirement and not a fulfilment: these asks are still open, and they
       // will stay open until a vendor that may write the slot reaches them (#209).
@@ -380,7 +395,9 @@ function formatSummary(
       // `linksNoAnchor` does: these reviews named a cigar the catalog cannot
       // resolve, and a reviewer NEVER mints — so nothing was written and nothing
       // is queued. It is registry debt, and the fix is brand aliases in curation.
-      lines.push(`  reviews unresolved (no catalog target), skipped and never minted: ${reviews.unresolved}`);
+      lines.push(
+        `  reviews unresolved (no catalog target), skipped and never minted: ${reviews.unresolved}`,
+      );
     }
   }
   if (result.error) lines.push(`  error: ${result.error}`);
@@ -391,34 +408,6 @@ function formatSummary(
     // exactly backwards: they are the things this run decided NOT to write.
     lines.push(dryRun ? "would write:" : "notes:");
     for (const line of result.report) lines.push(`  ${line}`);
-  }
-  return lines.join("\n");
-}
-
-// The fleet roll-up printed after the last vendor's own summary. One line per
-// vendor in the order they ran, so the tier ordering is legible in the log, then
-// the totals an operator (and the alerting on the Job) reads first.
-//
-// `skipped` is kept out of `failed` deliberately: it means another process held
-// that vendor's lane lock, which is the lock doing its job, not an incident.
-function formatFleetSummary(result: FleetResult, photosEnabled: boolean, dryRun: boolean): string {
-  const succeeded = result.outcomes.filter((o) => o.status === "succeeded").length;
-  const skipped = result.outcomes.filter((o) => o.status === "skipped").length;
-  const lines = [
-    `fleet ${result.mode}  vendors=${result.outcomes.length} succeeded=${succeeded} ` +
-      `failed=${result.failed} skipped=${skipped}` +
-      `${photosEnabled ? "" : "  [photos disabled]"}${dryRun ? "  [dry run]" : ""}`,
-  ];
-  for (const outcome of result.outcomes) {
-    lines.push(
-      `  tier ${outcome.tier}  ${outcome.slug}  ${outcome.status}` +
-        (outcome.error ? `  ${outcome.error}` : ""),
-    );
-  }
-  for (const name of result.unregistered) {
-    // An enabled row nothing can crawl: a registry/deploy mismatch, named so it can
-    // be acted on rather than counted so it can be ignored.
-    lines.push(`  no adapter for enabled vendor "${name}" — skipped`);
   }
   return lines.join("\n");
 }
@@ -450,7 +439,11 @@ function openDatabase(databaseUrl: string): ReturnType<typeof createDatabase> {
 // per-adapter, and one shared limiter would spread one vendor's manners over
 // another's domain — and its own lane lock and crawl_runs row, so a fleet run is N
 // ordinary runs in sequence.
-async function runFleetMode(args: CrawlArgs, mode: CrawlMode, databaseUrl: string): Promise<number> {
+async function runFleetMode(
+  args: CrawlArgs,
+  mode: CrawlMode,
+  databaseUrl: string,
+): Promise<number> {
   const storage = photoStorageFromEnv();
   const { db, pool } = openDatabase(databaseUrl);
   try {
@@ -460,14 +453,25 @@ async function runFleetMode(args: CrawlArgs, mode: CrawlMode, databaseUrl: strin
         runIngest(
           {
             db,
-            fetcher: createFetcher({ minIntervalMs: adapter.minIntervalMs, maxPages: adapter.maxPages }),
+            fetcher: createFetcher({
+              minIntervalMs: adapter.minIntervalMs,
+              maxPages: adapter.maxPages,
+            }),
             storage,
             now: () => new Date(),
           },
-          { adapter, vendorId, mode, limit: args.limit, dryRun: args.dryRun, fromTop: args.fromTop },
+          {
+            adapter,
+            vendorId,
+            mode,
+            limit: args.limit,
+            dryRun: args.dryRun,
+            fromTop: args.fromTop,
+          },
         ),
       onVendor: (outcome, adapter) => {
-        if (outcome.drift.length > 0) console.warn(formatVendorPostureDrift(outcome.name, outcome.drift).join("\n"));
+        if (outcome.drift.length > 0)
+          console.warn(formatVendorPostureDrift(outcome.name, outcome.drift).join("\n"));
         if (outcome.status === "skipped") {
           console.log(
             `crawl ${outcome.slug} (${mode})  status=skipped\n` +
@@ -476,14 +480,19 @@ async function runFleetMode(args: CrawlArgs, mode: CrawlMode, databaseUrl: strin
         } else if (outcome.result) {
           console.log(formatSummary(adapter, mode, outcome.result, storage !== null, args.dryRun));
         } else {
-          console.error(`crawl ${outcome.slug} (${mode})  status=failed\n  error: ${outcome.error ?? "unknown"}`);
+          console.error(
+            `crawl ${outcome.slug} (${mode})  status=failed\n  error: ${outcome.error ?? "unknown"}`,
+          );
         }
       },
       onUnregistered: (name) =>
-        console.warn(`vendor "${name}" is crawl_enabled but no adapter is registered for it — skipped.`),
+        console.warn(
+          `vendor "${name}" is crawl_enabled but no adapter is registered for it — skipped.`,
+        ),
     });
-    console.log(formatFleetSummary(result, storage !== null, args.dryRun));
-    return result.failed > 0 ? 1 : 0;
+    const verdict = await assessFleet(db, result);
+    console.log(formatFleetSummary(result, verdict, storage !== null, args.dryRun));
+    return verdict.exitCode;
   } finally {
     await pool.end();
   }
@@ -517,7 +526,11 @@ async function runProbeMode(adapter: VendorAdapter): Promise<number> {
 
 // --import-approved: diff a local wiki snapshot against the registry; apply behind
 // --yes. No Reddit API calls in this lane.
-async function runImportApprovedMode(filePath: string, apply: boolean, databaseUrl: string): Promise<number> {
+async function runImportApprovedMode(
+  filePath: string,
+  apply: boolean,
+  databaseUrl: string,
+): Promise<number> {
   let content: string;
   try {
     content = readFileSync(filePath, "utf8");
@@ -547,7 +560,11 @@ async function runImportApprovedMode(filePath: string, apply: boolean, databaseU
 // resolves no registry row and brackets no crawl_runs row — the brand_images rows
 // and this report ARE the record. --probe is read-only (no storage, no image
 // requests) and exists to seed the QID allowlists.
-function formatBrandImages(result: BrandImagesResult, photosEnabled: boolean, dryRun: boolean): string {
+function formatBrandImages(
+  result: BrandImagesResult,
+  photosEnabled: boolean,
+  dryRun: boolean,
+): string {
   const s = result.stats;
   const lines = [
     `brand-images  status=${result.status}${photosEnabled ? "" : "  [photos disabled]"}${dryRun ? "  [dry run]" : ""}`,
@@ -644,7 +661,9 @@ async function main(): Promise<number> {
       // Seeding MINTS catalog rows. Every enabled vendor may feed the catalog
       // (ADR-015 — structure has no tier), but doing it to the whole fleet on one
       // command is a decision an operator should have to make one shop at a time.
-      console.error("error: --all-enabled takes --mode offers or enrich; run a seed per vendor\n\n" + USAGE);
+      console.error(
+        "error: --all-enabled takes --mode offers or enrich; run a seed per vendor\n\n" + USAGE,
+      );
       return 2;
     }
     const databaseUrl = args.databaseUrl ?? process.env.DATABASE_URL ?? null;
@@ -661,7 +680,9 @@ async function main(): Promise<number> {
   }
   const adapter = getAdapter(args.vendor);
   if (!adapter) {
-    console.error(`error: unknown vendor "${args.vendor}" (known: ${adapterSlugs().join(", ") || "none"})`);
+    console.error(
+      `error: unknown vendor "${args.vendor}" (known: ${adapterSlugs().join(", ") || "none"})`,
+    );
     return 2;
   }
 
@@ -686,7 +707,10 @@ async function main(): Promise<number> {
   const mode = args.mode;
   try {
     const vendorId = await resolveVendor(db, adapter);
-    const fetcher = createFetcher({ minIntervalMs: adapter.minIntervalMs, maxPages: adapter.maxPages });
+    const fetcher = createFetcher({
+      minIntervalMs: adapter.minIntervalMs,
+      maxPages: adapter.maxPages,
+    });
 
     // ONE RUNNER PER (VENDOR, MODE) FOR THE WHOLE RUN (#157). Everything the run
     // does that must not be doubled — selecting the open set, spending a vendor's

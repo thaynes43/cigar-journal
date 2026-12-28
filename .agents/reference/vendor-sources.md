@@ -357,3 +357,19 @@ skeleton; prices from the WooCommerce indies first after a live ToS read;
 skip CI; Holt's only after its ToS; Cuban Lou's is an admin/registry
 decision with the embargo flag attached; Reddit wiki via the official API,
 admin-triggered, attributed.
+
+## When a fleet run exits 1 (OP1545)
+
+`crawl --all-enabled` walks every enabled shop and exits 1 only when the fleet is
+unwell: every attempted shop failed, more than 25% of them did, or one shop has
+failed every run for 14 days (`PERSISTENT_FAILURE_DAYS` in `core/fleet.ts`). One
+failing shop exits 0, so the CronJob reads Complete, but it is not hidden:
+
+- the log carries `SHOP FAILED <slug>: <error> (failing N runs in a row since
+  <date>)` and a last line `fleet <mode> DEGRADED (exit 0): ... failed: <slug>`;
+- its `crawl_runs` row is `status = failed` with the error:
+  `SELECT status, error, started_at FROM crawl_runs WHERE kind = 'enrich' ORDER BY started_at DESC`
+  joined to `vendors` by `vendor_id`;
+- a timeout of our own 15 s limit reads `request timed out after 15000ms: <url>`.
+
+Alert on the log lines (`SHOP FAILED`, `DEGRADED`), not only on the Job.

@@ -64,9 +64,9 @@ describe("fetchBinary size bound", () => {
         }),
     );
 
-    await expect(fetcher.fetchBinary("https://example.test/original.jpg", CAP)).rejects.toBeInstanceOf(
-      MaxBytesExceededError,
-    );
+    await expect(
+      fetcher.fetchBinary("https://example.test/original.jpg", CAP),
+    ).rejects.toBeInstanceOf(MaxBytesExceededError);
     // The 40MB body is 10k chunks; the fetcher took none of them. The one pull
     // that can show up here is the stream's own read-ahead (WHATWG default
     // highWaterMark), which happens whether or not anyone reads.
@@ -78,11 +78,13 @@ describe("fetchBinary size bound", () => {
     // No content-length at all, and a body that would never stop: the layer-1
     // check cannot help, so only the running count can end this.
     const probe = probeStream(Number.POSITIVE_INFINITY, 256);
-    const fetcher = fetcherFor(() => new Response(probe.stream, { headers: { "content-type": "image/jpeg" } }));
-
-    await expect(fetcher.fetchBinary("https://example.test/endless.jpg", CAP)).rejects.toBeInstanceOf(
-      MaxBytesExceededError,
+    const fetcher = fetcherFor(
+      () => new Response(probe.stream, { headers: { "content-type": "image/jpeg" } }),
     );
+
+    await expect(
+      fetcher.fetchBinary("https://example.test/endless.jpg", CAP),
+    ).rejects.toBeInstanceOf(MaxBytesExceededError);
     // 1024-byte cap, 256-byte chunks: four fill it, the fifth crosses and stops
     // the read — plus the stream's one-chunk read-ahead. An endless body ends
     // in six pulls, which is the whole claim.
@@ -93,7 +95,10 @@ describe("fetchBinary size bound", () => {
   it("aborts a body that understates its own content-length", async () => {
     const probe = probeStream(8 * CAP, 512);
     const fetcher = fetcherFor(
-      () => new Response(probe.stream, { headers: { "content-type": "image/jpeg", "content-length": "10" } }),
+      () =>
+        new Response(probe.stream, {
+          headers: { "content-type": "image/jpeg", "content-length": "10" },
+        }),
     );
 
     await expect(fetcher.fetchBinary("https://example.test/liar.jpg", CAP)).rejects.toBeInstanceOf(
@@ -126,7 +131,9 @@ describe("fetchBinary size bound", () => {
         controller.close();
       },
     });
-    const fetcher = fetcherFor(() => new Response(stream, { headers: { "content-type": "image/jpeg" } }));
+    const fetcher = fetcherFor(
+      () => new Response(stream, { headers: { "content-type": "image/jpeg" } }),
+    );
 
     const result = await fetcher.fetchBinary("https://example.test/logo.jpg", CAP);
     expect(result.body.equals(bytes)).toBe(true);
@@ -134,7 +141,9 @@ describe("fetchBinary size bound", () => {
 
   it("still buffers unbounded when no cap is passed — the cap is opt-in per call", async () => {
     const probe = probeStream(4 * CAP, 512);
-    const fetcher = fetcherFor(() => new Response(probe.stream, { headers: { "content-type": "image/jpeg" } }));
+    const fetcher = fetcherFor(
+      () => new Response(probe.stream, { headers: { "content-type": "image/jpeg" } }),
+    );
 
     const result = await fetcher.fetchBinary("https://example.test/unbounded.jpg");
     expect(result.body.length).toBe(4 * CAP);
@@ -175,7 +184,10 @@ const PAGEVIEW_429 = loadFixture("live-429-pageviewcount.html", "cigarworld-de")
 // A fetcher over a scripted sequence of responses with a CONTROLLED clock: the
 // injected `sleep` advances it, so what the limiter waited is a number this file
 // can assert on rather than real elapsed time.
-function scriptedFetcher(responses: Array<() => Response>, options: { minIntervalMs?: number } = {}) {
+function scriptedFetcher(
+  responses: Array<() => Response>,
+  options: { minIntervalMs?: number } = {},
+) {
   let clock = 0;
   const slept: number[] = [];
   let call = 0;
@@ -207,7 +219,9 @@ describe("a throttled response (429/503)", () => {
   it("waits the Retry-After the vendor named and retries once, then succeeds", async () => {
     const { fetcher, slept, calls } = scriptedFetcher([throttled, ok]);
 
-    const result = await fetcher.fetchText("https://www.cigarworld.de/zigarren/kuba/regulares/x-01008_64");
+    const result = await fetcher.fetchText(
+      "https://www.cigarworld.de/zigarren/kuba/regulares/x-01008_64",
+    );
 
     expect(result.status).toBe(200);
     expect(calls()).toBe(2);
@@ -266,7 +280,10 @@ describe("a throttled response (429/503)", () => {
   it("reads the HTTP-date spelling of Retry-After", async () => {
     // `now()` starts at 0 in this harness, so an absolute date 4s past the epoch
     // is a 4s wait. Both spellings are legal and vendors serve both.
-    const { fetcher, slept } = scriptedFetcher([() => throttled({ "retry-after": new Date(4000).toUTCString() }), ok]);
+    const { fetcher, slept } = scriptedFetcher([
+      () => throttled({ "retry-after": new Date(4000).toUTCString() }),
+      ok,
+    ]);
 
     await fetcher.fetchText("https://example.test/a");
 
@@ -320,5 +337,39 @@ describe("a network failure", () => {
     expect(calls).toBe(2);
     expect((error as { cause?: { code?: string } }).cause?.code).toBe("CERT_HAS_EXPIRED");
     expect(describeError(error)).toBe("fetch failed (CERT_HAS_EXPIRED: certificate has expired)");
+  });
+});
+
+// OUR OWN TIMEOUT NAMES ITSELF (OP1545). A shop that never answers used to be
+// recorded as "This operation was aborted" in every nightly summary.
+describe("a request that exceeds the timeout", () => {
+  it("fails twice with a message naming the URL and the limit, the abort kept on cause", async () => {
+    let calls = 0;
+    const fetcher = createFetcher({
+      minIntervalMs: 0,
+      jitterMs: 0,
+      allowFastInterval: true,
+      timeoutMs: 5,
+      sleep: () => Promise.resolve(),
+      fetchImpl: (_url, init) => {
+        calls += 1;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+        });
+      },
+    });
+
+    const error = await fetcher.fetchText("https://shop.test/robots.txt").then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(calls).toBe(2);
+    expect((error as Error).message).toBe(
+      "request timed out after 5ms: https://shop.test/robots.txt",
+    );
+    expect(describeError(error)).toMatch(
+      /^request timed out after 5ms: https:\/\/shop\.test\/robots\.txt \(.*abort/i,
+    );
   });
 });
