@@ -274,9 +274,9 @@ export async function assessFleet(
       // A history read that fails must not turn a verdict into a crash; the shop
       // is still named, only without its duration.
     }
-    // An outcome with no result threw before it had a `crawl_runs` row, so this
-    // night is not in the history yet.
-    if (outcome.result === null)
+    // An outcome with no `crawl_runs` row (it threw before one was opened, or a
+    // dry run wrote none) is not in the history yet, so this night is added.
+    if (outcome.result?.crawlRunId == null)
       streak = { since: streak?.since ?? now, runs: (streak?.runs ?? 0) + 1 };
     const persistent =
       streak !== null && streak.runs >= 2 && now.getTime() - streak.since.getTime() >= persistentMs;

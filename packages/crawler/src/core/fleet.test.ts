@@ -303,21 +303,27 @@ describe("fleet walk (embedded Postgres)", () => {
         mode: "enrich",
         runVendor: async (adapter, vendorId) => {
           const failed = failing.includes(adapter.slug);
-          await pg.db.insert(crawlRuns).values({
-            vendorId,
-            kind: "enrich",
-            status: failed ? "failed" : "succeeded",
-            error: failed ? "request timed out after 15000ms: https://shop.test/robots.txt" : null,
-            startedAt: new Date("2026-12-28T02:00:00Z"),
-            finishedAt: new Date("2026-12-28T02:00:31Z"),
-          });
+          const [row] = await pg.db
+            .insert(crawlRuns)
+            .values({
+              vendorId,
+              kind: "enrich",
+              status: failed ? "failed" : "succeeded",
+              error: failed
+                ? "request timed out after 15000ms: https://shop.test/robots.txt"
+                : null,
+              startedAt: new Date("2026-12-28T02:00:00Z"),
+              finishedAt: new Date("2026-12-28T02:00:31Z"),
+            })
+            .returning({ id: crawlRuns.id });
+          const withRow = (r: IngestResult): IngestResult => ({ ...r, crawlRunId: row!.id });
           // As runIngest does: the row is closed failed and the run RETURNS failed.
           if (failed)
             return {
-              ...result("failed"),
+              ...withRow(result("failed")),
               error: "request timed out after 15000ms: https://shop.test/robots.txt",
             };
-          return result("succeeded");
+          return withRow(result("succeeded"));
         },
       });
       return { fleet, ids };
@@ -436,6 +442,30 @@ describe("fleet walk (embedded Postgres)", () => {
       expect(short.exitCode).toBe(0);
     });
 
+    it("a failed dry run (no crawl_runs row) still counts tonight in the streak", async () => {
+      await clearRegistry();
+      const id = await register(foxCigar, { tier: 1 });
+      const fleet: FleetResult = {
+        mode: "enrich",
+        unregistered: [],
+        failed: 1,
+        outcomes: [
+          {
+            vendorId: id,
+            name: foxCigar.name,
+            slug: "fox-cigar",
+            tier: 1,
+            status: "failed",
+            result: { ...result("failed"), error: "x" },
+            error: "x",
+            drift: [],
+          },
+        ],
+      };
+      const verdict = await assessFleet(pg.db, fleet, { now: NOW, maxFailedShare: 1 });
+      expect(verdict.failures[0]!.streak).toEqual({ since: NOW, runs: 1 });
+    });
+
     it("a success ends the streak", async () => {
       await clearRegistry();
       const id = await register(foxCigar, { tier: 1 });
@@ -445,14 +475,12 @@ describe("fleet walk (embedded Postgres)", () => {
         ["failed", "2026-12-27"],
       ] as const;
       for (const [status, day] of rows) {
-        await pg.db
-          .insert(crawlRuns)
-          .values({
-            vendorId: id,
-            kind: "enrich",
-            status,
-            startedAt: new Date(`${day}T02:00:00Z`),
-          });
+        await pg.db.insert(crawlRuns).values({
+          vendorId: id,
+          kind: "enrich",
+          status,
+          startedAt: new Date(`${day}T02:00:00Z`),
+        });
       }
       const streak = await failureStreak(pg.db, id, "enrich");
       expect(streak?.runs).toBe(1);
